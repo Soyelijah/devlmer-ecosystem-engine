@@ -672,6 +672,92 @@
       }
     ]
   },
+  "expense_management": {
+    "label": "Expense Management Platform",
+    "description": "Expense approval and reimbursement system with receipts, budgets, spending policy, and audit trail",
+    "skills": {
+      "core": [
+        "xlsx",
+        "pdf",
+        "web-artifacts-builder"
+      ],
+      "domain": [
+        "finance:reconciliation",
+        "finance:variance-analysis",
+        "finance:journal-entry-prep",
+        "finance:audit-support",
+        "finance:close-management"
+      ],
+      "operations": [
+        "operations:compliance-tracking",
+        "operations:process-optimization",
+        "legal:compliance"
+      ]
+    },
+    "mcps": {
+      "required": [
+        {
+          "name": "github",
+          "reason": "Code management with audit trail"
+        }
+      ],
+      "recommended": [
+        {
+          "name": "slack",
+          "search_terms": [
+            "slack",
+            "notifications"
+          ],
+          "reason": "Approval requests and reminders"
+        },
+        {
+          "name": "sendgrid",
+          "search_terms": [
+            "sendgrid",
+            "email"
+          ],
+          "reason": "Approval and reimbursement emails"
+        },
+        {
+          "name": "sentry",
+          "search_terms": [
+            "sentry",
+            "error tracking"
+          ],
+          "reason": "Error monitoring"
+        }
+      ]
+    },
+    "agents": {
+      "approval_workflow_agent": "Validate approval state transitions, approver roles, and separation of duties",
+      "expense_policy_agent": "Check receipt requirements, spending limits, and policy exceptions",
+      "budget_agent": "Monitor department and cost center spend against budgets",
+      "audit_trail_agent": "Verify that every expense state change is recorded in the audit log"
+    },
+    "custom_skills_to_create": [
+      {
+        "name": "expense-approval-workflow",
+        "description": "Design multi-level expense approval flows: submission, review, rejection, reimbursement, and audit logging",
+        "triggers": [
+          "expense approval",
+          "approval workflow",
+          "reimbursement",
+          "approver"
+        ]
+      },
+      {
+        "name": "expense-policy",
+        "description": "Define spending policies: receipt requirements, category limits, cost center budgets, and exceptions",
+        "triggers": [
+          "expense policy",
+          "spending limit",
+          "receipt",
+          "cost center",
+          "budget"
+        ]
+      }
+    ]
+  },
   "marketplace": {
     "label": "Two-Sided Marketplace",
     "description": "Marketplace connecting buyers and sellers with search, payments, and trust",

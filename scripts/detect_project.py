@@ -228,8 +228,14 @@ class ProjectFingerprinter:
     }
 
     # ═══════════════════════════════════════════════════════════════
-    # DOMAIN DETECTION — 22 domains with weighted keywords
+    # DOMAIN DETECTION — 23 domains with weighted keywords
     # Higher weight = stronger signal. "keyword:weight" format
+    # "a|b:weight" treats a and b as the same keyword.
+    # Optional "requires" ignores a domain without enough distinctive evidence:
+    #   "any_of" + "min": at least "min" of these keywords match
+    #   "all_of": every group has at least one matching keyword
+    #   "prose_forms": replaces a keyword that is ambiguous in README and config
+    #                  text (None = only count it in file names)
     # ═══════════════════════════════════════════════════════════════
     DOMAIN_PATTERNS = {
         "ecommerce": {
@@ -246,6 +252,31 @@ class ProjectFingerprinter:
                         "candlestick:3", "ohlcv:3", "ticker:2", "market_data:3",
                         "backtest:3", "drawdown:3", "sharpe:3", "alpha:3"],
             "tech_boost": {"timescaledb": 0.3, "redis": 0.1, "websocket": 0.2}
+        },
+        "expense_management": {
+            "keywords": ["expense:3", "reimbursement:3", "approval:3", "approver:3",
+                        "receipt:3", "budget:2", "cost_center|cost_centre:3", "policy:2",
+                        "invoice:2", "claim:2", "payroll:2", "finance:2", "audit:2",
+                        "compliance:2", "spend|spending:3", "department:2",
+                        "pending_approval:3", "rejected:2", "reimbursed:3",
+                        "accounts_payable:3"],
+            # Insurance, audit and cloud-cost tools also mention expenses or spend,
+            # so require all three parts of an expense workflow.
+            "requires": {
+                "all_of": [
+                    # What money
+                    ["expense", "reimbursement|reimbursed", "spend|spending",
+                     "cost_center|cost_centre", "accounts_payable"],
+                    # Who submits or approves it
+                    ["employee", "approver", "approval", "accounts_payable",
+                     "manager_approval|manager_approve|managers_approve|line_manager"],
+                    # What is submitted, or the limit it is checked against
+                    ["receipt", "invoice", "budget", "per_diem|mileage"],
+                ],
+                # Prose mentions approval of anything (claims, cloud resources...)
+                "prose_forms": {"approval": "expense_approval|reimbursement_approval"},
+            },
+            "tech_boost": {}
         },
         "healthtech": {
             "keywords": ["patient:3", "diagnosis:3", "medical:3", "health:2", "ehr:3",
@@ -266,9 +297,19 @@ class ProjectFingerprinter:
             "tech_boost": {"stripe": 0.2, "clerk": 0.2, "auth0": 0.2}
         },
         "social": {
-            "keywords": ["post:2", "feed:3", "profile:2", "follow:3", "like:2",
-                        "comment:2", "share:2", "timeline:3", "notification:1",
-                        "friend:2", "message:1", "story:2", "reel:3"],
+            "keywords": ["post:2", "feed:3", "profile:2", "follow|follower:3",
+                        "like:2", "comment:2", "share:2", "timeline:3",
+                        "notification:1", "friend:2", "message:1", "story:2",
+                        "reel:3"],
+            # Comments, messages and profiles appear in any app, and prose says
+            # "POST request", "tools like X" and "follow these steps".
+            "requires": {
+                "any_of": ["feed", "follow|follower", "timeline", "friend", "reel",
+                           "post", "like"],
+                "min": 3,
+                "prose_forms": {"post": "posts", "like": "likes",
+                                "follow|follower": None},
+            },
             "tech_boost": {"redis": 0.1, "elasticsearch": 0.2}
         },
         "marketplace": {
@@ -424,7 +465,8 @@ class ProjectFingerprinter:
         # scores >0.5, promote it as primary and demote devtools to secondary.
         # See blueprints/ecosystems.json for the full business domain set.
         DEMOTE_DEVTOOLS_IF_BUSINESS = {
-            "ecommerce", "logistics", "fintech", "saas", "healthcare", "education",
+            "ecommerce", "logistics", "fintech", "expense_management", "saas",
+            "healthcare", "education",
             "social", "marketplace", "retail_multirole_firebase", "iot", "gaming",
             "media", "real_estate", "travel", "hospitality"
         }
@@ -709,32 +751,101 @@ class ProjectFingerprinter:
     # ───────────────────────────────────────────────────────────────
     # DOMAIN DETECTION — weighted keywords + tech boost
     # ───────────────────────────────────────────────────────────────
+    @staticmethod
+    def _normalize_words(text: str) -> str:
+        """Lowercase text and separate its words with single spaces.
+
+        Splits camelCase, snake_case, kebab-case and paths, so "CostCenter",
+        "cost_center" and "cost-center" all yield "cost center". Plural acronyms
+        such as "NFTs" stay whole. Mixed-case words are also appended unsplit, so
+        names such as "OpenAPI" still match the keyword "openapi".
+        """
+        words = []
+        compounds = []
+        cache = {}
+        for token in re.findall(r"[^\W_]+", text):
+            split = cache.get(token)
+            if split is None:
+                split = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", token)
+                split = re.sub(r"([A-Z])(?![A-Z]s(?![a-z]))([A-Z][a-z])", r"\1 \2", split)
+                cache[token] = split
+            words.append(split)
+            if split != token:
+                compounds.append(token)
+        return " ".join(words + compounds).lower()
+
+    @classmethod
+    def _count_keyword(cls, keyword: str, words: str, word_counts: Counter) -> int:
+        """Count whole-word occurrences of a keyword, singular or plural.
+
+        Alternatives are separated by "|". `word_counts` holds the individual words
+        of `words`, so single-word keywords do not rescan large projects.
+        """
+        total = 0
+        for alternative in keyword.split("|"):
+            base = cls._normalize_words(alternative)
+            forms = [base, base + "s", base + "es"]
+            if base.endswith("y"):
+                forms.append(base[:-1] + "ies")
+            elif base.endswith("z"):
+                forms.append(base + "zes")
+            if " " in base:
+                total += sum(f" {words} ".count(f" {form} ") for form in forms)
+            else:
+                total += sum(word_counts[form] for form in forms)
+        return total
+
     def _detect_domains(self):
-        # Build searchable text from files + dirs + key config content
-        all_text = " ".join(self.files + self.dirs).lower().replace("/", " ").replace("_", " ").replace("-", " ")
+        # Build searchable text from files + dirs + key config content. Names and
+        # prose stay separate because some words are only telling in one of them.
+        prose_parts = []
         for f in self.files:
             if any(f.endswith(x) for x in ["README.md", "package.json", "pyproject.toml", "CLAUDE.md", "Cargo.toml", "mix.exs"]):
-                all_text += " " + self._read_head(f).lower()
+                prose_parts.append(self._read_head(f))
+        names = self._normalize_words(" ".join(self.files + self.dirs))
+        prose = self._normalize_words(" ".join(prose_parts))
+        name_counts = Counter(names.split())
+        prose_counts = Counter(prose.split())
 
         for domain, config in self.DOMAIN_PATTERNS.items():
             total_weight = 0
             max_possible = 0
             for kw_spec in config["keywords"]:
-                parts = kw_spec.split(":")
-                kw, weight = parts[0], int(parts[1])
+                kw, weight_text = kw_spec.split(":")
+                weight = int(weight_text)
                 max_possible += weight
-                if kw in all_text:
+                count = (self._count_keyword(kw, names, name_counts)
+                         + self._count_keyword(kw, prose, prose_counts))
+                if count:
                     # Count occurrences (capped at 5)
-                    occurrences = min(all_text.count(kw), 5)
-                    total_weight += weight * (1 + 0.1 * (occurrences - 1))
+                    total_weight += weight * (1 + 0.1 * (min(count, 5) - 1))
+
+            # Technologies only reinforce a domain; they are not evidence of one.
+            if total_weight == 0:
+                continue
+
+            requires = config.get("requires")
+            if requires:
+                prose_forms = requires.get("prose_forms", {})
+
+                def found(kw: str) -> bool:
+                    prose_kw = prose_forms.get(kw, kw)
+                    return bool(
+                        self._count_keyword(kw, names, name_counts)
+                        or (prose_kw and self._count_keyword(prose_kw, prose, prose_counts))
+                    )
+
+                if sum(map(found, requires.get("any_of", []))) < requires.get("min", 0):
+                    continue
+                if not all(any(map(found, group)) for group in requires.get("all_of", [])):
+                    continue
 
             # Apply tech boost
             for tech, boost in config.get("tech_boost", {}).items():
                 if tech in self.detected_tech and self.detected_tech[tech] > 0.3:
                     total_weight += boost * max_possible
 
-            if total_weight > 0 and max_possible > 0:
-                self.detected_domains[domain] = min(total_weight / (max_possible * 0.35), 1.0)
+            self.detected_domains[domain] = min(total_weight / (max_possible * 0.35), 1.0)
 
     # ───────────────────────────────────────────────────────────────
     # STACK CLASSIFICATION

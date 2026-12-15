@@ -3,12 +3,13 @@
 DYSA Project Intelligence Engine v3.0 — Enterprise Project Fingerprinter
 
 Scans any codebase and produces a structured project profile:
-- 80+ technology signatures with confidence scoring
-- 22 business domains with weighted keyword matching
+- 157 technology signatures with confidence scoring
+- 18 business domains with weighted keyword matching
 - Architecture pattern detection (8 patterns)
 - Maturity assessment on 12 axes
 - Multi-domain fusion (projects can match multiple domains)
-- Dependency graph awareness
+- Real dependency parsing (package.json, requirements.txt, docker-compose.yml)
+- Import statement analysis for actual framework usage
 - Security posture assessment
 """
 
@@ -227,8 +228,14 @@ class ProjectFingerprinter:
     }
 
     # ═══════════════════════════════════════════════════════════════
-    # DOMAIN DETECTION — 22 domains with weighted keywords
+    # DOMAIN DETECTION — 23 domains with weighted keywords
     # Higher weight = stronger signal. "keyword:weight" format
+    # "a|b:weight" treats a and b as the same keyword.
+    # Optional "requires" ignores a domain without enough distinctive evidence:
+    #   "any_of" + "min": at least "min" of these keywords match
+    #   "all_of": every group has at least one matching keyword
+    #   "prose_forms": replaces a keyword that is ambiguous in README and config
+    #                  text (None = only count it in file names)
     # ═══════════════════════════════════════════════════════════════
     DOMAIN_PATTERNS = {
         "ecommerce": {
@@ -245,6 +252,31 @@ class ProjectFingerprinter:
                         "candlestick:3", "ohlcv:3", "ticker:2", "market_data:3",
                         "backtest:3", "drawdown:3", "sharpe:3", "alpha:3"],
             "tech_boost": {"timescaledb": 0.3, "redis": 0.1, "websocket": 0.2}
+        },
+        "expense_management": {
+            "keywords": ["expense:3", "reimbursement:3", "approval:3", "approver:3",
+                        "receipt:3", "budget:2", "cost_center|cost_centre:3", "policy:2",
+                        "invoice:2", "claim:2", "payroll:2", "finance:2", "audit:2",
+                        "compliance:2", "spend|spending:3", "department:2",
+                        "pending_approval:3", "rejected:2", "reimbursed:3",
+                        "accounts_payable:3"],
+            # Insurance, audit and cloud-cost tools also mention expenses or spend,
+            # so require all three parts of an expense workflow.
+            "requires": {
+                "all_of": [
+                    # What money
+                    ["expense", "reimbursement|reimbursed", "spend|spending",
+                     "cost_center|cost_centre", "accounts_payable"],
+                    # Who submits or approves it
+                    ["employee", "approver", "approval", "accounts_payable",
+                     "manager_approval|manager_approve|managers_approve|line_manager"],
+                    # What is submitted, or the limit it is checked against
+                    ["receipt", "invoice", "budget", "per_diem|mileage"],
+                ],
+                # Prose mentions approval of anything (claims, cloud resources...)
+                "prose_forms": {"approval": "expense_approval|reimbursement_approval"},
+            },
+            "tech_boost": {}
         },
         "healthtech": {
             "keywords": ["patient:3", "diagnosis:3", "medical:3", "health:2", "ehr:3",
@@ -265,9 +297,19 @@ class ProjectFingerprinter:
             "tech_boost": {"stripe": 0.2, "clerk": 0.2, "auth0": 0.2}
         },
         "social": {
-            "keywords": ["post:2", "feed:3", "profile:2", "follow:3", "like:2",
-                        "comment:2", "share:2", "timeline:3", "notification:1",
-                        "friend:2", "message:1", "story:2", "reel:3"],
+            "keywords": ["post:2", "feed:3", "profile:2", "follow|follower:3",
+                        "like:2", "comment:2", "share:2", "timeline:3",
+                        "notification:1", "friend:2", "message:1", "story:2",
+                        "reel:3"],
+            # Comments, messages and profiles appear in any app, and prose says
+            # "POST request", "tools like X" and "follow these steps".
+            "requires": {
+                "any_of": ["feed", "follow|follower", "timeline", "friend", "reel",
+                           "post", "like"],
+                "min": 3,
+                "prose_forms": {"post": "posts", "like": "likes",
+                                "follow|follower": None},
+            },
             "tech_boost": {"redis": 0.1, "elasticsearch": 0.2}
         },
         "marketplace": {
@@ -393,6 +435,12 @@ class ProjectFingerprinter:
         self.file_stats: Counter = Counter()
         self.detected_tech: dict[str, float] = {}
         self.detected_domains: dict[str, float] = {}
+        self.parsed_dependencies: dict = {
+            "npm_packages": [],
+            "python_packages": [],
+            "docker_services": [],
+            "scripts_available": []
+        }
 
     # ───────────────────────────────────────────────────────────────
     # PUBLIC API
@@ -401,17 +449,39 @@ class ProjectFingerprinter:
         """Full project scan → structured fingerprint."""
         self._collect_files()
         self._detect_technologies()
+        self._parse_package_json()
+        self._parse_requirements_txt()
+        self._parse_docker_compose()
+        self._analyze_imports()
         self._detect_domains()
 
         tech_sorted = sorted(self.detected_tech.items(), key=lambda x: -x[1])
         domain_sorted = sorted(self.detected_domains.items(), key=lambda x: -x[1])
 
-        # Multi-domain: return all with >25% confidence
-        primary_domain = domain_sorted[0] if domain_sorted and domain_sorted[0][1] > 0.15 else ("generic", 0)
-        secondary = [d for d in domain_sorted[1:5] if d[1] > 0.15]
+        # Multi-domain: return all with >25% confidence.
+        # Devtools demotion: when a project has a heavy .claude/ (skills/scripts/agents),
+        # the devtools heuristic over-fires (~0.86 confidence) even when the underlying
+        # business is retail/ecommerce/fintech/etc. If a non-devtools business domain
+        # scores >0.5, promote it as primary and demote devtools to secondary.
+        # See blueprints/ecosystems.json for the full business domain set.
+        DEMOTE_DEVTOOLS_IF_BUSINESS = {
+            "ecommerce", "logistics", "fintech", "expense_management", "saas",
+            "healthcare", "education",
+            "social", "marketplace", "retail_multirole_firebase", "iot", "gaming",
+            "media", "real_estate", "travel", "hospitality"
+        }
+        if (domain_sorted and domain_sorted[0][0] == "devtools" and
+            any(d[0] in DEMOTE_DEVTOOLS_IF_BUSINESS and d[1] > 0.5 for d in domain_sorted[1:])):
+            business_first = [d for d in domain_sorted if d[0] != "devtools"]
+            primary_domain = business_first[0] if business_first else domain_sorted[0]
+            secondary = [d for d in domain_sorted if d[0] != primary_domain[0]][:4]
+        else:
+            primary_domain = domain_sorted[0] if domain_sorted and domain_sorted[0][1] > 0.15 else ("generic", 0)
+            secondary = [d for d in domain_sorted[1:5] if d[1] > 0.15]
+        secondary = [d for d in secondary if d[1] > 0.15]
 
         return {
-            "engine_version": "3.0.0",
+            "engine_version": "4.0.5",
             "project_path": str(self.root),
             "project_name": self.root.name,
 
@@ -437,6 +507,9 @@ class ProjectFingerprinter:
 
             # Security posture
             "security": self._assess_security(),
+
+            # Parsed dependencies (real package names extracted)
+            "parsed_dependencies": self.parsed_dependencies,
 
             # File stats
             "file_stats": dict(self.file_stats.most_common(20)),
@@ -464,11 +537,31 @@ class ProjectFingerprinter:
             ".tox", "coverage", ".pytest_cache", ".mypy_cache",
             "target", ".gradle", ".idea", ".vscode", ".turbo",
             ".output", ".svelte-kit", ".vercel", ".netlify",
-            "android/build", "ios/Pods", ".dart_tool"
+            "android/build", "ios/Pods", ".dart_tool",
+            # DEE self-contamination exclusions (Issues #21, #30)
+            ".claude", ".dee", ".agents", "devlmer-ecosystem-engine",
         }
+
+        # Issue #30 — also load user-defined exclusions from .deeignore
+        deeignore_path = os.path.join(self.root, ".deeignore")
+        if os.path.isfile(deeignore_path):
+            try:
+                with open(deeignore_path, "r", encoding="utf-8") as f:
+                    for line in f:
+                        line = line.strip()
+                        if line and not line.startswith("#"):
+                            skip.add(line)
+            except (IOError, OSError):
+                pass
+
         for dirpath, dirnames, filenames in os.walk(self.root):
+            # Filter by name-level skip list
             dirnames[:] = [d for d in dirnames if d not in skip]
             rel_dir = os.path.relpath(dirpath, self.root)
+            # Also skip the `skills` directory when it lives inside .claude / .agents / .dee
+            # to prevent DEE skill files from contaminating domain detection (#21, #30)
+            if rel_dir.startswith((".claude", ".agents", ".dee")):
+                dirnames[:] = [d for d in dirnames if d != "skills"]
             self.dirs.append(rel_dir)
             for fn in filenames:
                 rel = os.path.join(rel_dir, fn)
@@ -519,34 +612,240 @@ class ProjectFingerprinter:
                 self.detected_tech[tech] = min(score / max(len(sigs), 1), 1.0)
 
     # ───────────────────────────────────────────────────────────────
+    # REAL DEPENDENCY PARSING
+    # ───────────────────────────────────────────────────────────────
+    def _parse_package_json(self):
+        """Extract npm packages, versions, and scripts from package.json."""
+        pkg_files = [f for f in self.files if f.endswith("package.json")]
+        for pkg_file in pkg_files[:3]:  # Check up to 3 package.json files
+            content = self._read_head(pkg_file, lines=500)
+            if not content:
+                continue
+            try:
+                data = json.loads(content)
+                # Extract dependencies
+                for dep_obj in [data.get("dependencies", {}), data.get("devDependencies", {})]:
+                    for pkg_name in dep_obj.keys():
+                        if pkg_name not in self.parsed_dependencies["npm_packages"]:
+                            self.parsed_dependencies["npm_packages"].append(pkg_name)
+                            # Boost confidence for detected technologies
+                            for tech in self.detected_tech:
+                                if pkg_name.lower() in tech or tech in pkg_name.lower():
+                                    self.detected_tech[tech] = min(0.9, self.detected_tech[tech])
+
+                # Extract scripts
+                scripts = data.get("scripts", {})
+                for script_name in scripts.keys():
+                    if script_name not in self.parsed_dependencies["scripts_available"]:
+                        self.parsed_dependencies["scripts_available"].append(script_name)
+            except (json.JSONDecodeError, KeyError):
+                pass
+
+    def _parse_requirements_txt(self):
+        """Extract Python packages from requirements.txt and pyproject.toml."""
+        # Handle requirements.txt
+        req_files = [f for f in self.files if f.endswith("requirements.txt")]
+        for req_file in req_files[:3]:
+            content = self._read_head(req_file, lines=200)
+            if not content:
+                continue
+            for line in content.split("\n"):
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    # Extract package name (before ==, >=, <=, ~=, !=, etc.)
+                    pkg_match = re.match(r"^([a-zA-Z0-9_\-\.]+)", line)
+                    if pkg_match:
+                        pkg_name = pkg_match.group(1)
+                        if pkg_name not in self.parsed_dependencies["python_packages"]:
+                            self.parsed_dependencies["python_packages"].append(pkg_name)
+                            # Boost confidence for detected technologies
+                            for tech in self.detected_tech:
+                                if pkg_name.lower() in tech or tech in pkg_name.lower():
+                                    self.detected_tech[tech] = min(0.9, self.detected_tech[tech])
+
+        # Handle pyproject.toml
+        pyproject_files = [f for f in self.files if f.endswith("pyproject.toml")]
+        for pyproject_file in pyproject_files[:2]:
+            content = self._read_head(pyproject_file, lines=300)
+            if not content:
+                continue
+            # Extract dependencies from [project] dependencies section
+            in_deps = False
+            for line in content.split("\n"):
+                if "[project]" in line or "dependencies" in line:
+                    in_deps = True
+                elif line.startswith("[") and "dependencies" not in line:
+                    in_deps = False
+                elif in_deps and "=" in line:
+                    pkg_match = re.match(r'^\s*"?([a-zA-Z0-9_\-\.]+)"?', line)
+                    if pkg_match:
+                        pkg_name = pkg_match.group(1)
+                        if pkg_name not in self.parsed_dependencies["python_packages"]:
+                            self.parsed_dependencies["python_packages"].append(pkg_name)
+                            # Boost confidence for detected technologies
+                            for tech in self.detected_tech:
+                                if pkg_name.lower() in tech or tech in pkg_name.lower():
+                                    self.detected_tech[tech] = min(0.9, self.detected_tech[tech])
+
+    def _parse_docker_compose(self):
+        """Extract Docker services and environment variables from docker-compose.yml."""
+        docker_files = [f for f in self.files if "docker-compose" in f and f.endswith(("yml", "yaml"))]
+        for docker_file in docker_files:
+            content = self._read_head(docker_file, lines=300)
+            if not content:
+                continue
+            # Extract service names (lines starting with service_name:)
+            for line in content.split("\n"):
+                line_stripped = line.strip()
+                if ":" in line_stripped and not line_stripped.startswith("#"):
+                    # Look for service definitions (not indented properties)
+                    if not line.startswith("  ") or (line.startswith("  ") and not any(x in line for x in ["image:", "ports:", "environment:", "volumes:"])):
+                        service_match = re.match(r"^([a-zA-Z0-9_\-]+):\s*$", line_stripped)
+                        if service_match:
+                            service = service_match.group(1)
+                            if service not in ["version", "services"] and service not in self.parsed_dependencies["docker_services"]:
+                                self.parsed_dependencies["docker_services"].append(service)
+
+    def _analyze_imports(self):
+        """Sample top 20 .py and .ts/.tsx files to extract import statements."""
+        py_files = [f for f in self.files if f.endswith(".py")][:20]
+        ts_files = [f for f in self.files if f.endswith((".ts", ".tsx")) and not f.endswith(".d.ts")][:20]
+
+        # Combine both lists
+        sample_files = py_files + ts_files
+
+        for sample_file in sample_files:
+            content = self._read_head(sample_file, lines=100)
+            if not content:
+                continue
+
+            # Python imports: from X import Y, import X
+            for line in content.split("\n"):
+                line = line.strip()
+                if line.startswith("from ") or line.startswith("import "):
+                    if "import" in line:
+                        # Extract module name
+                        match = re.match(r"(?:from\s+([a-zA-Z0-9_\.]+)|import\s+([a-zA-Z0-9_\.]+))", line)
+                        if match:
+                            module = match.group(1) or match.group(2)
+                            if module:
+                                # Use first part of dotted path
+                                base_module = module.split(".")[0]
+                                # Check if it matches any tech
+                                for tech in self.detected_tech:
+                                    if base_module.lower() == tech or base_module.lower().replace("_", "-") == tech:
+                                        # Set confidence to 0.9 for actual imports found
+                                        self.detected_tech[tech] = 0.9
+
+                # TypeScript/JavaScript imports: import X from 'module'
+                ts_match = re.search(r"import\s+.*?from\s+['\"]([^'\"]+)['\"]", line)
+                if ts_match:
+                    module = ts_match.group(1)
+                    # Handle scoped packages and relative imports
+                    if not module.startswith("."):
+                        base_module = module.split("/")[0]
+                        for tech in self.detected_tech:
+                            if base_module.lower() == tech or base_module.lower().replace("_", "-") == tech:
+                                self.detected_tech[tech] = 0.9
+
+    # ───────────────────────────────────────────────────────────────
     # DOMAIN DETECTION — weighted keywords + tech boost
     # ───────────────────────────────────────────────────────────────
+    @staticmethod
+    def _normalize_words(text: str) -> str:
+        """Lowercase text and separate its words with single spaces.
+
+        Splits camelCase, snake_case, kebab-case and paths, so "CostCenter",
+        "cost_center" and "cost-center" all yield "cost center". Plural acronyms
+        such as "NFTs" stay whole. Mixed-case words are also appended unsplit, so
+        names such as "OpenAPI" still match the keyword "openapi".
+        """
+        words = []
+        compounds = []
+        cache = {}
+        for token in re.findall(r"[^\W_]+", text):
+            split = cache.get(token)
+            if split is None:
+                split = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", token)
+                split = re.sub(r"([A-Z])(?![A-Z]s(?![a-z]))([A-Z][a-z])", r"\1 \2", split)
+                cache[token] = split
+            words.append(split)
+            if split != token:
+                compounds.append(token)
+        return " ".join(words + compounds).lower()
+
+    @classmethod
+    def _count_keyword(cls, keyword: str, words: str, word_counts: Counter) -> int:
+        """Count whole-word occurrences of a keyword, singular or plural.
+
+        Alternatives are separated by "|". `word_counts` holds the individual words
+        of `words`, so single-word keywords do not rescan large projects.
+        """
+        total = 0
+        for alternative in keyword.split("|"):
+            base = cls._normalize_words(alternative)
+            forms = [base, base + "s", base + "es"]
+            if base.endswith("y"):
+                forms.append(base[:-1] + "ies")
+            elif base.endswith("z"):
+                forms.append(base + "zes")
+            if " " in base:
+                total += sum(f" {words} ".count(f" {form} ") for form in forms)
+            else:
+                total += sum(word_counts[form] for form in forms)
+        return total
+
     def _detect_domains(self):
-        # Build searchable text from files + dirs + key config content
-        all_text = " ".join(self.files + self.dirs).lower().replace("/", " ").replace("_", " ").replace("-", " ")
+        # Build searchable text from files + dirs + key config content. Names and
+        # prose stay separate because some words are only telling in one of them.
+        prose_parts = []
         for f in self.files:
             if any(f.endswith(x) for x in ["README.md", "package.json", "pyproject.toml", "CLAUDE.md", "Cargo.toml", "mix.exs"]):
-                all_text += " " + self._read_head(f).lower()
+                prose_parts.append(self._read_head(f))
+        names = self._normalize_words(" ".join(self.files + self.dirs))
+        prose = self._normalize_words(" ".join(prose_parts))
+        name_counts = Counter(names.split())
+        prose_counts = Counter(prose.split())
 
         for domain, config in self.DOMAIN_PATTERNS.items():
             total_weight = 0
             max_possible = 0
             for kw_spec in config["keywords"]:
-                parts = kw_spec.split(":")
-                kw, weight = parts[0], int(parts[1])
+                kw, weight_text = kw_spec.split(":")
+                weight = int(weight_text)
                 max_possible += weight
-                if kw in all_text:
+                count = (self._count_keyword(kw, names, name_counts)
+                         + self._count_keyword(kw, prose, prose_counts))
+                if count:
                     # Count occurrences (capped at 5)
-                    occurrences = min(all_text.count(kw), 5)
-                    total_weight += weight * (1 + 0.1 * (occurrences - 1))
+                    total_weight += weight * (1 + 0.1 * (min(count, 5) - 1))
+
+            # Technologies only reinforce a domain; they are not evidence of one.
+            if total_weight == 0:
+                continue
+
+            requires = config.get("requires")
+            if requires:
+                prose_forms = requires.get("prose_forms", {})
+
+                def found(kw: str) -> bool:
+                    prose_kw = prose_forms.get(kw, kw)
+                    return bool(
+                        self._count_keyword(kw, names, name_counts)
+                        or (prose_kw and self._count_keyword(prose_kw, prose, prose_counts))
+                    )
+
+                if sum(map(found, requires.get("any_of", []))) < requires.get("min", 0):
+                    continue
+                if not all(any(map(found, group)) for group in requires.get("all_of", [])):
+                    continue
 
             # Apply tech boost
             for tech, boost in config.get("tech_boost", {}).items():
                 if tech in self.detected_tech and self.detected_tech[tech] > 0.3:
                     total_weight += boost * max_possible
 
-            if total_weight > 0 and max_possible > 0:
-                self.detected_domains[domain] = min(total_weight / (max_possible * 0.35), 1.0)
+            self.detected_domains[domain] = min(total_weight / (max_possible * 0.35), 1.0)
 
     # ───────────────────────────────────────────────────────────────
     # STACK CLASSIFICATION
@@ -635,16 +934,38 @@ class ProjectFingerprinter:
     # MATURITY ASSESSMENT — 12 axes
     # ───────────────────────────────────────────────────────────────
     def _assess_maturity(self) -> dict:
+        # Each axis returns True if there's *concrete evidence* the practice is in place.
+        # Heuristics expanded in 4.0.5 to catch stacks the original rules missed:
+        #   - linting: now detects `tsc --noEmit` / eslint / biome / oxlint / prettier in package.json scripts
+        #   - monitoring: now counts /api/health endpoints + healthcheck routes (not just APM SaaS)
+        #   - security: now counts firestore.rules + helmet + express-rate-limit + firebase-admin
         axes = {
             "testing":        self._has("test", "spec", "conftest"),
             "ci_cd":          self._has_dir(".github/workflows") or self._has_file(".gitlab-ci.yml"),
             "containerized":  self._has_file("Dockerfile") or self._has_file("docker-compose.yml"),
-            "linting":        any(self._has_file(f) for f in [".eslintrc.js", ".eslintrc.json", "eslint.config.js", "biome.json", "ruff.toml", ".flake8", ".pylintrc"]),
+            "linting": (
+                any(self._has_file(f) for f in [
+                    ".eslintrc.js", ".eslintrc.json", "eslint.config.js", "biome.json",
+                    "ruff.toml", ".flake8", ".pylintrc", "oxlint.json",
+                    ".prettierrc", ".prettierrc.json", "dprint.json"
+                ])
+                or self._has_package_script_with("tsc", "eslint", "biome", "oxlint", "ruff", "prettier")
+            ),
             "type_safety":    self.file_stats.get("ts", 0) + self.file_stats.get("tsx", 0) > 0,
-            "monitoring":     any(t in self.detected_tech for t in ["sentry", "datadog", "prometheus", "opentelemetry"]),
+            "monitoring": (
+                any(t in self.detected_tech for t in ["sentry", "datadog", "prometheus", "opentelemetry", "newrelic"])
+                or self._has_in_source("/api/health", "/healthcheck", "/health", "healthcheck", "healthz")
+            ),
             "documentation":  self._has_dir("docs/") or self._has_file("README.md"),
             "env_management": self._has_file(".env.example") or self._has_file(".env.sample"),
-            "security":       self._has_file("SECURITY.md") or self._has_file(".snyk"),
+            "security": (
+                self._has_file("SECURITY.md")
+                or self._has_file(".snyk")
+                or self._has_file("firestore.rules")  # Firebase Security Rules
+                or self._has_file("storage.rules")
+                or self._has("rate_limit") or self._has("throttle")
+                or any(t in self.detected_tech for t in ["helmet", "express-rate-limit", "firebase-admin"])
+            ),
             "api_docs":       self._has_file("openapi.yaml") or self._has("swagger") or self._has("api/docs"),
             "migrations":     self._has_dir("migrations/") or self._has_file("alembic.ini") or self._has_dir("prisma/migrations"),
             "i18n":           self._has_dir("locales/") or self._has_dir("i18n/"),
@@ -693,24 +1014,50 @@ class ProjectFingerprinter:
     # SECURITY POSTURE
     # ───────────────────────────────────────────────────────────────
     def _assess_security(self) -> dict:
-        has_auth = any(t in self.detected_tech for t in
-                      ["auth0", "clerk", "nextauth", "lucia", "jwt", "oauth", "keycloak", "supertokens"])
+        # 4.0.5: expanded auth provider list to include Firebase Auth, Passport, iron-session,
+        # next-auth (modern name), supertokens, betterauth — these were all false-negatives before.
+        # Also: has_rate_limiting now recognizes express-rate-limit as evidence.
+        AUTH_TECH = [
+            "auth0", "clerk", "nextauth", "next-auth", "lucia", "jwt", "oauth",
+            "keycloak", "supertokens", "firebase", "firebase-admin", "passport",
+            "iron-session", "betterauth", "lucia-auth"
+        ]
+        has_auth = any(t in self.detected_tech for t in AUTH_TECH)
         has_env_example = self._has_file(".env.example") or self._has_file(".env.sample")
         has_gitignore_env = False
         if self._has_file(".gitignore"):
             gi = self._read_head(".gitignore", 100)
             has_gitignore_env = ".env" in gi
 
+        # Map raw tech keys to canonical provider names so consumers don't see dupes
+        # like ["firebase","firebase-admin"] — both collapse to "firebase-auth".
+        PROVIDER_MAP = {
+            "auth0": "auth0", "clerk": "clerk",
+            "nextauth": "nextauth", "next-auth": "nextauth",
+            "lucia": "lucia", "lucia-auth": "lucia",
+            "jwt": "jwt", "oauth": "oauth", "keycloak": "keycloak",
+            "supertokens": "supertokens",
+            "firebase": "firebase-auth", "firebase-admin": "firebase-auth",
+            "passport": "passport", "iron-session": "iron-session", "betterauth": "betterauth"
+        }
+        auth_provider = sorted(set(
+            PROVIDER_MAP[t] for t in self.detected_tech if t in PROVIDER_MAP
+        ))
+
         return {
             "has_auth": has_auth,
-            "auth_provider": [t for t in ["auth0", "clerk", "nextauth", "lucia", "jwt", "oauth", "keycloak"]
-                            if t in self.detected_tech],
+            "auth_provider": auth_provider,
             "env_secured": has_gitignore_env,
             "has_env_example": has_env_example,
             "has_security_policy": self._has_file("SECURITY.md"),
-            "has_rate_limiting": self._has("rate_limit") or self._has("throttle"),
-            "has_cors": self._has("cors"),
+            "has_rate_limiting": (
+                self._has_in_source("ratelimit", "rate_limit", "rate-limit", "throttle", "express-rate-limit")
+                or "express-rate-limit" in self.detected_tech
+            ),
+            "has_cors": self._has("cors") or "cors" in self.detected_tech,
             "has_helmet": self._has_file("package.json") and "helmet" in self._read_head("package.json") if self._has_file("package.json") else False,
+            "has_firestore_rules": self._has_file("firestore.rules"),
+            "has_storage_rules": self._has_file("storage.rules"),
         }
 
     # ───────────────────────────────────────────────────────────────
@@ -724,6 +1071,55 @@ class ProjectFingerprinter:
 
     def _has_dir(self, name: str) -> bool:
         return any(name.rstrip("/") in d for d in self.dirs)
+
+    def _has_package_script_with(self, *keywords) -> bool:
+        """Check if any npm script value in package.json contains any of the keywords.
+
+        Used by maturity assessment to detect `tsc --noEmit` as evidence of linting,
+        even when there's no explicit .eslintrc / biome.json config file. Many TS
+        projects use `pnpm lint = tsc --noEmit` as their only static check.
+        """
+        if not self._has_file("package.json"):
+            return False
+        try:
+            pkg_path = self.root / "package.json"
+            if not pkg_path.exists():
+                return False
+            with open(pkg_path, encoding="utf-8") as f:
+                pkg = json.load(f)
+            scripts = pkg.get("scripts", {})
+            return any(
+                any(kw in v for kw in keywords)
+                for v in scripts.values()
+                if isinstance(v, str)
+            )
+        except Exception:
+            return False
+
+    def _has_in_source(self, *keywords, extensions=("ts", "tsx", "js", "jsx", "py", "go", "rs")) -> bool:
+        """Search the *content* of source files for any keyword (case-insensitive).
+
+        Unlike _has() which only matches filenames, this opens each source file and
+        scans the first 200 lines. Used to detect runtime patterns like '/api/health'
+        endpoints, 'rate_limit' middleware calls, etc. that don't show up in file names.
+
+        Scans at most 200 source files; caches reads via _read_head.
+        """
+        kw_lower = tuple(k.lower() for k in keywords)
+        seen = 0
+        for f in self.files:
+            if seen >= 200:
+                break
+            if not any(f.endswith("." + ext) for ext in extensions):
+                continue
+            seen += 1
+            try:
+                content = self._read_head(f, 200).lower()
+                if any(kw in content for kw in kw_lower):
+                    return True
+            except Exception:
+                continue
+        return False
 
 
 def main():
