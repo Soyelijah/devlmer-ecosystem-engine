@@ -231,11 +231,11 @@ class ProjectFingerprinter:
     # DOMAIN DETECTION — 23 domains with weighted keywords
     # Higher weight = stronger signal. "keyword:weight" format
     # "a|b:weight" treats a and b as the same keyword.
-    # Optional "requires" ignores a domain without enough distinctive evidence:
+    # Optional "prose_forms" replaces a keyword that is ambiguous in README and
+    # config text (None = only count it in file names).
+    # Optional "requires" ignores a domain unless one of these holds:
     #   "any_of" + "min": at least "min" of these keywords match
     #   "all_of": every group has at least one matching keyword
-    #   "prose_forms": replaces a keyword that is ambiguous in README and config
-    #                  text (None = only count it in file names)
     # ═══════════════════════════════════════════════════════════════
     DOMAIN_PATTERNS = {
         "ecommerce": {
@@ -250,7 +250,7 @@ class ProjectFingerprinter:
                         "strategy:2", "signal:3", "binance:3", "order:1", "position:3",
                         "risk:2", "pnl:3", "profit:2", "stop_loss:3", "take_profit:3",
                         "candlestick:3", "ohlcv:3", "ticker:2", "market_data:3",
-                        "backtest:3", "drawdown:3", "sharpe:3", "alpha:3"],
+                        "backtest|backtester|backtesting:3", "drawdown:3", "sharpe:3", "alpha:3"],
             "tech_boost": {"timescaledb": 0.3, "redis": 0.1, "websocket": 0.2}
         },
         "expense_management": {
@@ -273,13 +273,15 @@ class ProjectFingerprinter:
                     # What is submitted, or the limit it is checked against
                     ["receipt", "invoice", "budget", "per_diem|mileage"],
                 ],
-                # Prose mentions approval of anything (claims, cloud resources...)
-                "prose_forms": {"approval": "expense_approval|reimbursement_approval"},
+            },
+            # Prose mentions approval of anything (claims, cloud resources...)
+            "prose_forms": {
+                "approval": "expense_approval|reimbursement_approval|manager_approval",
             },
             "tech_boost": {}
         },
         "healthtech": {
-            "keywords": ["patient:3", "diagnosis:3", "medical:3", "health:2", "ehr:3",
+            "keywords": ["patient:3", "diagnosis:3", "medical:3", "health|healthcare:2", "ehr:3",
                         "clinical:3", "prescription:3", "hipaa:3", "fhir:3", "telehealth:3",
                         "appointment:2", "provider:2", "insurance:2", "claim:2"],
             "tech_boost": {}
@@ -297,23 +299,27 @@ class ProjectFingerprinter:
             "tech_boost": {"stripe": 0.2, "clerk": 0.2, "auth0": 0.2}
         },
         "social": {
-            "keywords": ["post:2", "feed:3", "profile:2", "follow|follower:3",
+            "keywords": ["post:2", "feed:3", "profile:2", "follow|follower|following:3",
                         "like:2", "comment:2", "share:2", "timeline:3",
                         "notification:1", "friend:2", "message:1", "story:2",
                         "reel:3"],
-            # Comments, messages and profiles appear in any app, and prose says
-            # "POST request", "tools like X" and "follow these steps".
+            # Either rule is enough. Conventional social apps match three distinctive
+            # words (any_of). Forums have fewer, so comments and profiles, common in
+            # any app, count only together with posts and a feed (all_of). A blog
+            # with all four looks the same and gets social as a secondary domain.
             "requires": {
-                "any_of": ["feed", "follow|follower", "timeline", "friend", "reel",
-                           "post", "like"],
+                "any_of": ["feed", "follow|follower|following", "timeline", "friend",
+                           "reel", "post", "like"],
                 "min": 3,
-                "prose_forms": {"post": "posts", "like": "likes",
-                                "follow|follower": None},
+                "all_of": [["post"], ["feed", "timeline"], ["comment"], ["profile"]],
             },
+            # Prose says "POST request", "tools like X" and "follow these steps"
+            "prose_forms": {"post": "posts", "like": "likes",
+                            "follow|follower|following": None},
             "tech_boost": {"redis": 0.1, "elasticsearch": 0.2}
         },
         "marketplace": {
-            "keywords": ["listing:3", "seller:3", "buyer:3", "bid:3", "review:2",
+            "keywords": ["listing:3", "seller:3", "buyer:3", "bid|bidder|bidding:3", "review|reviewer:2",
                         "rating:2", "category:1", "commission:3", "escrow:3",
                         "dispute:2", "payout:2", "gmv:3", "take_rate:3"],
             "tech_boost": {"stripe": 0.2, "algolia": 0.2}
@@ -324,14 +330,14 @@ class ProjectFingerprinter:
             "tech_boost": {}
         },
         "chatbot": {
-            "keywords": ["conversation:2", "intent:3", "entity:3", "dialog:3", "nlp:3",
+            "keywords": ["conversation|conversational:2", "intent:3", "entity:3", "dialog:3", "nlp:3",
                         "chatbot:3", "utterance:3", "dialog_flow:3", "nlu:3",
                         "slot_filling:3", "response_template:3", "fallback:2",
                         "channel:1", "webhook:1"],
             "tech_boost": {"langchain": 0.3, "openai_sdk": 0.2, "anthropic_sdk": 0.2}
         },
         "ai_agent": {
-            "keywords": ["agent:2", "tool_use:3", "chain:2", "prompt:2", "llm:3",
+            "keywords": ["agent|agentic:2", "tool_use:3", "chain:2", "prompt|prompting:2", "llm:3",
                         "embedding:3", "vector:3", "rag:3", "retrieval:3",
                         "autonomous:3", "planning:2", "reasoning:3", "memory:2",
                         "function_calling:3", "tool:1"],
@@ -340,19 +346,19 @@ class ProjectFingerprinter:
                           "crewai": 0.4, "autogen": 0.4}
         },
         "analytics": {
-            "keywords": ["dashboard:2", "metric:2", "report:2", "chart:2", "visualization:3",
+            "keywords": ["dashboard:2", "metric:2", "report|reporting:2", "chart|charting:2", "visualization:3",
                         "kpi:3", "funnel:2", "cohort:3", "retention:2", "etl:3",
                         "data_pipeline:3", "warehouse:3", "dimension:3", "measure:3"],
             "tech_boost": {"dbt": 0.4, "airflow": 0.3, "elasticsearch": 0.2}
         },
         "devtools": {
             "keywords": ["cli:3", "plugin:2", "extension:2", "sdk:3", "api:1",
-                        "webhook:2", "middleware:1", "lint:2", "formatter:3",
-                        "package:2", "registry:2", "scaffold:3", "generator:3"],
+                        "webhook:2", "middleware:1", "lint|linter|linting:2", "formatter:3",
+                        "package:2", "registry:2", "scaffold|scaffolding:3", "generator:3"],
             "tech_boost": {}
         },
         "content": {
-            "keywords": ["blog:3", "article:3", "cms:3", "author:2", "publish:2",
+            "keywords": ["blog|blogging|blogger:3", "article:3", "cms:3", "author:2", "publish|published|publisher|publishing:2",
                         "media:2", "editor:2", "content:2", "markdown:2", "post:1",
                         "seo:2", "slug:2", "draft:2", "editorial:3"],
             "tech_boost": {"sanity": 0.4, "strapi": 0.4, "contentful": 0.4, "ghost": 0.4}
@@ -364,21 +370,21 @@ class ProjectFingerprinter:
             "tech_boost": {"timescaledb": 0.2}
         },
         "gaming": {
-            "keywords": ["game:3", "player:3", "score:2", "level:2", "achievement:3",
-                        "leaderboard:3", "match:2", "lobby:3", "spawn:3", "inventory:1",
+            "keywords": ["game|gamer|gameplay:3", "player:3", "score:2", "level:2", "achievement:3",
+                        "leaderboard:3", "match|matchmaking:2", "lobby:3", "spawn:3", "inventory:1",
                         "quest:3", "npc:3", "multiplayer:3", "physics:2"],
             "tech_boost": {}
         },
         "hr": {
             "keywords": ["employee:3", "payroll:3", "leave:3", "recruitment:3",
                         "onboarding:2", "performance:2", "benefit:3", "applicant:3",
-                        "interview:3", "salary:3", "attendance:3", "timesheet:3"],
+                        "interview|interviewer|interviewing:3", "salary:3", "attendance:3", "timesheet:3"],
             "tech_boost": {}
         },
         "logistics": {
             "keywords": ["shipment:3", "tracking:2", "route:2", "warehouse:3",
-                        "delivery:3", "fleet:3", "dispatch:3", "carrier:3",
-                        "manifest:3", "pickup:2", "last_mile:3", "geofence:3"],
+                        "delivery:3", "fleet:3", "dispatch|dispatcher|dispatching:3", "carrier:3",
+                        "manifest:3", "pickup:2", "last_mile:3", "geofence|geofencing:3"],
             "tech_boost": {}
         },
         "real_estate": {
@@ -394,20 +400,20 @@ class ProjectFingerprinter:
             "tech_boost": {}
         },
         "marketing": {
-            "keywords": ["campaign:3", "audience:3", "segment:3", "conversion:3",
+            "keywords": ["campaign:3", "audience:3", "segment|segmentation:3", "conversion:3",
                         "funnel:2", "ab_test:3", "email_sequence:3", "landing:2",
                         "cta:3", "impression:3", "click_rate:3", "attribution:3"],
             "tech_boost": {}
         },
         "web3": {
             "keywords": ["blockchain:3", "smart_contract:3", "token:2", "nft:3",
-                        "defi:3", "dao:3", "mint:3", "stake:3", "swap:2",
+                        "defi:3", "dao:3", "mint|minted|minting:3", "stake|staked|staking:3", "swap|swapping:2",
                         "wallet:2", "metamask:3", "solidity:3", "evm:3"],
             "tech_boost": {"ethers": 0.4, "hardhat": 0.4, "foundry": 0.4, "solidity": 0.4, "wagmi": 0.3}
         },
         "api_platform": {
             "keywords": ["api_key:3", "rate_limit:3", "developer_portal:3", "documentation:2",
-                        "versioning:2", "deprecation:3", "throttle:3", "metered:3",
+                        "versioning:2", "deprecation:3", "throttle|throttled|throttling:3", "metered:3",
                         "openapi:3", "swagger:3", "endpoint:1", "sdk:2"],
             "tech_boost": {"graphql": 0.2, "trpc": 0.2}
         },
@@ -808,17 +814,24 @@ class ProjectFingerprinter:
         prose_counts = Counter(prose.split())
 
         for domain, config in self.DOMAIN_PATTERNS.items():
+            prose_forms = config.get("prose_forms", {})
+
+            def count(kw: str) -> int:
+                total = self._count_keyword(kw, names, name_counts)
+                prose_kw = prose_forms.get(kw, kw)
+                if prose_kw:
+                    total += self._count_keyword(prose_kw, prose, prose_counts)
+                return total
+
             total_weight = 0
             max_possible = 0
             for kw_spec in config["keywords"]:
                 kw, weight_text = kw_spec.split(":")
                 weight = int(weight_text)
                 max_possible += weight
-                count = (self._count_keyword(kw, names, name_counts)
-                         + self._count_keyword(kw, prose, prose_counts))
-                if count:
-                    # Count occurrences (capped at 5)
-                    total_weight += weight * (1 + 0.1 * (min(count, 5) - 1))
+                occurrences = min(count(kw), 5)
+                if occurrences:
+                    total_weight += weight * (1 + 0.1 * (occurrences - 1))
 
             # Technologies only reinforce a domain; they are not evidence of one.
             if total_weight == 0:
@@ -826,18 +839,11 @@ class ProjectFingerprinter:
 
             requires = config.get("requires")
             if requires:
-                prose_forms = requires.get("prose_forms", {})
-
-                def found(kw: str) -> bool:
-                    prose_kw = prose_forms.get(kw, kw)
-                    return bool(
-                        self._count_keyword(kw, names, name_counts)
-                        or (prose_kw and self._count_keyword(prose_kw, prose, prose_counts))
-                    )
-
-                if sum(map(found, requires.get("any_of", []))) < requires.get("min", 0):
-                    continue
-                if not all(any(map(found, group)) for group in requires.get("all_of", [])):
+                any_of = requires.get("any_of", [])
+                all_of = requires.get("all_of", [])
+                enough = any_of and sum(1 for kw in any_of if count(kw)) >= requires["min"]
+                complete = all_of and all(any(map(count, group)) for group in all_of)
+                if not (enough or complete):
                     continue
 
             # Apply tech boost

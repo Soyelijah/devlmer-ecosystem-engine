@@ -11,7 +11,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType
-from typing import Dict
+from typing import Dict, Tuple
 
 import pytest
 
@@ -303,6 +303,16 @@ SOCIAL_PROJECTS = {
         "README.md": "A small app with posts, likes, comments, profiles and a feed."
     },
     "network_files": _names("Feed", "Follow", "Timeline"),
+    "forum": {
+        **_names(
+            "Post", "Feed", "CommentThread", "ProfilePage", "Story", "MessageList"
+        ),
+        "README.md": "A forum with posts, comments and stories.",
+    },
+    "forum_readme": {
+        "README.md": "Members have a profile, share posts in a feed and comment on "
+        "them."
+    },
     "network_readme": {
         "README.md": "Follow people and see their posts in your feed and timeline."
     },
@@ -332,6 +342,17 @@ NOT_SOCIAL_PROJECTS = {
         "README.md": "A blog with articles, authors, drafts, slugs and markdown.",
         "content/posts/hello.md": "",
         "src/feed.xml.ts": "",
+    },
+    "blog_with_comments": {
+        "README.md": "A blog with articles, authors, drafts, slugs and markdown.",
+        "content/posts/hello.md": "",
+        "src/feed.xml.ts": "",
+        "src/Comments.tsx": "",
+    },
+    "blog_with_storybook": {
+        "content/posts/hello.md": "",
+        "src/feed.xml.ts": "",
+        "src/Button.stories.tsx": "",
     },
 }
 
@@ -567,6 +588,123 @@ class TestKnownLimitations:
         profile = _run_orchestrator(copy_root, project)
 
         assert "expense_management" not in profile["blueprints_matched"]
+
+
+# Forms of a keyword that are not plain plurals.
+WORD_VARIANTS = [
+    ("healthcare", "healthtech"),
+    ("published", "content"),
+    ("publishing", "content"),
+    ("blogging", "content"),
+    ("linter", "devtools"),
+    ("scaffolding", "devtools"),
+    ("minting", "web3"),
+    ("staking", "web3"),
+    ("backtesting", "fintech"),
+    ("bidding", "marketplace"),
+    ("conversational", "chatbot"),
+    ("agentic", "ai_agent"),
+    ("reporting", "analytics"),
+    ("gameplay", "gaming"),
+    ("dispatching", "logistics"),
+    ("segmentation", "marketing"),
+    ("throttling", "api_platform"),
+]
+
+
+@pytest.mark.parametrize(("text", "domain"), WORD_VARIANTS)
+def test_word_variants_still_match(scan, text: str, domain: str) -> None:
+    _, scores = scan({"README.md": text})
+
+    assert scores.get(domain, 0) > 0
+
+
+@pytest.mark.parametrize(
+    ("path", "domain"),
+    [(".eslintrc.json", "devtools"), ("src/router.ts", "logistics")],
+)
+def test_common_tooling_names_are_not_domains(scan, path: str, domain: str) -> None:
+    _, scores = scan({path: ""})
+
+    assert scores.get(domain, 0) == 0
+
+
+@pytest.mark.parametrize(
+    ("names", "prose", "domain"),
+    [
+        (
+            ("Feed", "Timeline", "Friends"),
+            "Follow these steps. Send a POST request with tools like Docker.",
+            "social",
+        ),
+        (
+            ("Expense", "Receipt", "Employee"),
+            "Deploys need approval.",
+            "expense_management",
+        ),
+    ],
+)
+def test_ambiguous_prose_does_not_raise_score(
+    scan, names: Tuple[str, ...], prose: str, domain: str
+) -> None:
+    files = _names(*names)
+
+    _, neutral = scan({**files, "README.md": "An app."})
+    _, ambiguous = scan({**files, "README.md": prose})
+
+    assert ambiguous[domain] == neutral[domain]
+
+
+def test_ambiguous_prose_does_not_install_expense_agents(
+    copy_root: Path, tmp_path: Path
+) -> None:
+    project = _write_project(
+        tmp_path,
+        {
+            **_names(
+                "Employee", "LeaveRequests", "Attendance", "Salary", "Expense", "Receipt"
+            ),
+            "README.md": "Deploys need approval.",
+        },
+    )
+
+    profile = _run_orchestrator(copy_root, project)
+
+    assert profile["fingerprint"]["domain"] == "hr"
+    assert "expense_management" not in profile["blueprints_matched"]
+
+
+class TestSocialRuleBoundaries:
+    """Accepted results at the edges of the forum rule."""
+
+    def test_forum_without_feed_is_generic(self, scan) -> None:
+        # Without a feed or timeline, these names fit any app with user content.
+        result, scores = scan(_names("Thread", "Post", "Comment", "Profile", "Vote"))
+
+        assert result["domain"] == "generic"
+        assert scores.get("social", 0) == 0
+
+    def test_blog_with_profiles_has_social_as_secondary(self, scan) -> None:
+        # Posts, a feed, comments and profiles are also what identifies a forum.
+        result, _ = scan(
+            {
+                "README.md": "A blog with articles, authors and drafts.",
+                "content/posts/hello.md": "",
+                "src/feed.xml.ts": "",
+                **_names("Comments", "ProfilePage"),
+            }
+        )
+
+        secondary = {domain["name"] for domain in result["secondary_domains"]}
+        assert result["domain"] == "content"
+        assert "social" in secondary
+
+    def test_expense_app_with_comments_and_feed_is_not_social(self, scan) -> None:
+        # EXPENSE_APP already has comments and profiles, but no posts.
+        result, scores = scan({**EXPENSE_APP, "src/ActivityFeed.tsx": ""})
+
+        assert result["domain"] == "expense_management"
+        assert scores.get("social", 0) == 0
 
 
 def test_trading_project_keeps_fintech_blueprint(
