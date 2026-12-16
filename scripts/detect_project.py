@@ -228,8 +228,14 @@ class ProjectFingerprinter:
     }
 
     # ═══════════════════════════════════════════════════════════════
-    # DOMAIN DETECTION — 22 domains with weighted keywords
+    # DOMAIN DETECTION — 23 domains with weighted keywords
     # Higher weight = stronger signal. "keyword:weight" format
+    # "a|b:weight" treats a and b as the same keyword.
+    # Optional "prose_forms" replaces a keyword that is ambiguous in README and
+    # config text (None = only count it in file names).
+    # Optional "requires" ignores a domain unless one of these holds:
+    #   "any_of" + "min": at least "min" of these keywords match
+    #   "all_of": every group has at least one matching keyword
     # ═══════════════════════════════════════════════════════════════
     DOMAIN_PATTERNS = {
         "ecommerce": {
@@ -244,11 +250,38 @@ class ProjectFingerprinter:
                         "strategy:2", "signal:3", "binance:3", "order:1", "position:3",
                         "risk:2", "pnl:3", "profit:2", "stop_loss:3", "take_profit:3",
                         "candlestick:3", "ohlcv:3", "ticker:2", "market_data:3",
-                        "backtest:3", "drawdown:3", "sharpe:3", "alpha:3"],
+                        "backtest|backtester|backtesting:3", "drawdown:3", "sharpe:3", "alpha:3"],
             "tech_boost": {"timescaledb": 0.3, "redis": 0.1, "websocket": 0.2}
         },
+        "expense_management": {
+            "keywords": ["expense:3", "reimbursement:3", "approval:3", "approver:3",
+                        "receipt:3", "budget:2", "cost_center|cost_centre:3", "policy:2",
+                        "invoice:2", "claim:2", "payroll:2", "finance:2", "audit:2",
+                        "compliance:2", "spend|spending:3", "department:2",
+                        "pending_approval:3", "rejected:2", "reimbursed:3",
+                        "accounts_payable:3"],
+            # Insurance, audit and cloud-cost tools also mention expenses or spend,
+            # so require all three parts of an expense workflow.
+            "requires": {
+                "all_of": [
+                    # What money
+                    ["expense", "reimbursement|reimbursed", "spend|spending",
+                     "cost_center|cost_centre", "accounts_payable"],
+                    # Who submits or approves it
+                    ["employee", "approver", "approval", "accounts_payable",
+                     "manager_approval|manager_approve|managers_approve|line_manager"],
+                    # What is submitted, or the limit it is checked against
+                    ["receipt", "invoice", "budget", "per_diem|mileage"],
+                ],
+            },
+            # Prose mentions approval of anything (claims, cloud resources...)
+            "prose_forms": {
+                "approval": "expense_approval|reimbursement_approval|manager_approval",
+            },
+            "tech_boost": {}
+        },
         "healthtech": {
-            "keywords": ["patient:3", "diagnosis:3", "medical:3", "health:2", "ehr:3",
+            "keywords": ["patient:3", "diagnosis:3", "medical:3", "health|healthcare:2", "ehr:3",
                         "clinical:3", "prescription:3", "hipaa:3", "fhir:3", "telehealth:3",
                         "appointment:2", "provider:2", "insurance:2", "claim:2"],
             "tech_boost": {}
@@ -266,13 +299,27 @@ class ProjectFingerprinter:
             "tech_boost": {"stripe": 0.2, "clerk": 0.2, "auth0": 0.2}
         },
         "social": {
-            "keywords": ["post:2", "feed:3", "profile:2", "follow:3", "like:2",
-                        "comment:2", "share:2", "timeline:3", "notification:1",
-                        "friend:2", "message:1", "story:2", "reel:3"],
+            "keywords": ["post:2", "feed:3", "profile:2", "follow|follower|following:3",
+                        "like:2", "comment:2", "share:2", "timeline:3",
+                        "notification:1", "friend:2", "message:1", "story:2",
+                        "reel:3"],
+            # Either rule is enough. Conventional social apps match three distinctive
+            # words (any_of). Forums have fewer, so comments and profiles, common in
+            # any app, count only together with posts and a feed (all_of). A blog
+            # with all four looks the same and gets social as a secondary domain.
+            "requires": {
+                "any_of": ["feed", "follow|follower|following", "timeline", "friend",
+                           "reel", "post", "like"],
+                "min": 3,
+                "all_of": [["post"], ["feed", "timeline"], ["comment"], ["profile"]],
+            },
+            # Prose says "POST request", "tools like X" and "follow these steps"
+            "prose_forms": {"post": "posts", "like": "likes",
+                            "follow|follower|following": None},
             "tech_boost": {"redis": 0.1, "elasticsearch": 0.2}
         },
         "marketplace": {
-            "keywords": ["listing:3", "seller:3", "buyer:3", "bid:3", "review:2",
+            "keywords": ["listing:3", "seller:3", "buyer:3", "bid|bidder|bidding:3", "review|reviewer:2",
                         "rating:2", "category:1", "commission:3", "escrow:3",
                         "dispute:2", "payout:2", "gmv:3", "take_rate:3"],
             "tech_boost": {"stripe": 0.2, "algolia": 0.2}
@@ -283,14 +330,14 @@ class ProjectFingerprinter:
             "tech_boost": {}
         },
         "chatbot": {
-            "keywords": ["conversation:2", "intent:3", "entity:3", "dialog:3", "nlp:3",
+            "keywords": ["conversation|conversational:2", "intent:3", "entity:3", "dialog:3", "nlp:3",
                         "chatbot:3", "utterance:3", "dialog_flow:3", "nlu:3",
                         "slot_filling:3", "response_template:3", "fallback:2",
                         "channel:1", "webhook:1"],
             "tech_boost": {"langchain": 0.3, "openai_sdk": 0.2, "anthropic_sdk": 0.2}
         },
         "ai_agent": {
-            "keywords": ["agent:2", "tool_use:3", "chain:2", "prompt:2", "llm:3",
+            "keywords": ["agent|agentic:2", "tool_use:3", "chain:2", "prompt|prompting:2", "llm:3",
                         "embedding:3", "vector:3", "rag:3", "retrieval:3",
                         "autonomous:3", "planning:2", "reasoning:3", "memory:2",
                         "function_calling:3", "tool:1"],
@@ -299,19 +346,19 @@ class ProjectFingerprinter:
                           "crewai": 0.4, "autogen": 0.4}
         },
         "analytics": {
-            "keywords": ["dashboard:2", "metric:2", "report:2", "chart:2", "visualization:3",
+            "keywords": ["dashboard:2", "metric:2", "report|reporting:2", "chart|charting:2", "visualization:3",
                         "kpi:3", "funnel:2", "cohort:3", "retention:2", "etl:3",
                         "data_pipeline:3", "warehouse:3", "dimension:3", "measure:3"],
             "tech_boost": {"dbt": 0.4, "airflow": 0.3, "elasticsearch": 0.2}
         },
         "devtools": {
             "keywords": ["cli:3", "plugin:2", "extension:2", "sdk:3", "api:1",
-                        "webhook:2", "middleware:1", "lint:2", "formatter:3",
-                        "package:2", "registry:2", "scaffold:3", "generator:3"],
+                        "webhook:2", "middleware:1", "lint|linter|linting:2", "formatter:3",
+                        "package:2", "registry:2", "scaffold|scaffolding:3", "generator:3"],
             "tech_boost": {}
         },
         "content": {
-            "keywords": ["blog:3", "article:3", "cms:3", "author:2", "publish:2",
+            "keywords": ["blog|blogging|blogger:3", "article:3", "cms:3", "author:2", "publish|published|publisher|publishing:2",
                         "media:2", "editor:2", "content:2", "markdown:2", "post:1",
                         "seo:2", "slug:2", "draft:2", "editorial:3"],
             "tech_boost": {"sanity": 0.4, "strapi": 0.4, "contentful": 0.4, "ghost": 0.4}
@@ -323,21 +370,21 @@ class ProjectFingerprinter:
             "tech_boost": {"timescaledb": 0.2}
         },
         "gaming": {
-            "keywords": ["game:3", "player:3", "score:2", "level:2", "achievement:3",
-                        "leaderboard:3", "match:2", "lobby:3", "spawn:3", "inventory:1",
+            "keywords": ["game|gamer|gameplay:3", "player:3", "score:2", "level:2", "achievement:3",
+                        "leaderboard:3", "match|matchmaking:2", "lobby:3", "spawn:3", "inventory:1",
                         "quest:3", "npc:3", "multiplayer:3", "physics:2"],
             "tech_boost": {}
         },
         "hr": {
             "keywords": ["employee:3", "payroll:3", "leave:3", "recruitment:3",
                         "onboarding:2", "performance:2", "benefit:3", "applicant:3",
-                        "interview:3", "salary:3", "attendance:3", "timesheet:3"],
+                        "interview|interviewer|interviewing:3", "salary:3", "attendance:3", "timesheet:3"],
             "tech_boost": {}
         },
         "logistics": {
             "keywords": ["shipment:3", "tracking:2", "route:2", "warehouse:3",
-                        "delivery:3", "fleet:3", "dispatch:3", "carrier:3",
-                        "manifest:3", "pickup:2", "last_mile:3", "geofence:3"],
+                        "delivery:3", "fleet:3", "dispatch|dispatcher|dispatching:3", "carrier:3",
+                        "manifest:3", "pickup:2", "last_mile:3", "geofence|geofencing:3"],
             "tech_boost": {}
         },
         "real_estate": {
@@ -353,20 +400,20 @@ class ProjectFingerprinter:
             "tech_boost": {}
         },
         "marketing": {
-            "keywords": ["campaign:3", "audience:3", "segment:3", "conversion:3",
+            "keywords": ["campaign:3", "audience:3", "segment|segmentation:3", "conversion:3",
                         "funnel:2", "ab_test:3", "email_sequence:3", "landing:2",
                         "cta:3", "impression:3", "click_rate:3", "attribution:3"],
             "tech_boost": {}
         },
         "web3": {
             "keywords": ["blockchain:3", "smart_contract:3", "token:2", "nft:3",
-                        "defi:3", "dao:3", "mint:3", "stake:3", "swap:2",
+                        "defi:3", "dao:3", "mint|minted|minting:3", "stake|staked|staking:3", "swap|swapping:2",
                         "wallet:2", "metamask:3", "solidity:3", "evm:3"],
             "tech_boost": {"ethers": 0.4, "hardhat": 0.4, "foundry": 0.4, "solidity": 0.4, "wagmi": 0.3}
         },
         "api_platform": {
             "keywords": ["api_key:3", "rate_limit:3", "developer_portal:3", "documentation:2",
-                        "versioning:2", "deprecation:3", "throttle:3", "metered:3",
+                        "versioning:2", "deprecation:3", "throttle|throttled|throttling:3", "metered:3",
                         "openapi:3", "swagger:3", "endpoint:1", "sdk:2"],
             "tech_boost": {"graphql": 0.2, "trpc": 0.2}
         },
@@ -424,7 +471,8 @@ class ProjectFingerprinter:
         # scores >0.5, promote it as primary and demote devtools to secondary.
         # See blueprints/ecosystems.json for the full business domain set.
         DEMOTE_DEVTOOLS_IF_BUSINESS = {
-            "ecommerce", "logistics", "fintech", "saas", "healthcare", "education",
+            "ecommerce", "logistics", "fintech", "expense_management", "saas",
+            "healthcare", "education",
             "social", "marketplace", "retail_multirole_firebase", "iot", "gaming",
             "media", "real_estate", "travel", "hospitality"
         }
@@ -709,32 +757,101 @@ class ProjectFingerprinter:
     # ───────────────────────────────────────────────────────────────
     # DOMAIN DETECTION — weighted keywords + tech boost
     # ───────────────────────────────────────────────────────────────
+    @staticmethod
+    def _normalize_words(text: str) -> str:
+        """Lowercase text and separate its words with single spaces.
+
+        Splits camelCase, snake_case, kebab-case and paths, so "CostCenter",
+        "cost_center" and "cost-center" all yield "cost center". Plural acronyms
+        such as "NFTs" stay whole. Mixed-case words are also appended unsplit, so
+        names such as "OpenAPI" still match the keyword "openapi".
+        """
+        words = []
+        compounds = []
+        cache = {}
+        for token in re.findall(r"[^\W_]+", text):
+            split = cache.get(token)
+            if split is None:
+                split = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", token)
+                split = re.sub(r"([A-Z])(?![A-Z]s(?![a-z]))([A-Z][a-z])", r"\1 \2", split)
+                cache[token] = split
+            words.append(split)
+            if split != token:
+                compounds.append(token)
+        return " ".join(words + compounds).lower()
+
+    @classmethod
+    def _count_keyword(cls, keyword: str, words: str, word_counts: Counter) -> int:
+        """Count whole-word occurrences of a keyword, singular or plural.
+
+        Alternatives are separated by "|". `word_counts` holds the individual words
+        of `words`, so single-word keywords do not rescan large projects.
+        """
+        total = 0
+        for alternative in keyword.split("|"):
+            base = cls._normalize_words(alternative)
+            forms = [base, base + "s", base + "es"]
+            if base.endswith("y"):
+                forms.append(base[:-1] + "ies")
+            elif base.endswith("z"):
+                forms.append(base + "zes")
+            if " " in base:
+                total += sum(f" {words} ".count(f" {form} ") for form in forms)
+            else:
+                total += sum(word_counts[form] for form in forms)
+        return total
+
     def _detect_domains(self):
-        # Build searchable text from files + dirs + key config content
-        all_text = " ".join(self.files + self.dirs).lower().replace("/", " ").replace("_", " ").replace("-", " ")
+        # Build searchable text from files + dirs + key config content. Names and
+        # prose stay separate because some words are only telling in one of them.
+        prose_parts = []
         for f in self.files:
             if any(f.endswith(x) for x in ["README.md", "package.json", "pyproject.toml", "CLAUDE.md", "Cargo.toml", "mix.exs"]):
-                all_text += " " + self._read_head(f).lower()
+                prose_parts.append(self._read_head(f))
+        names = self._normalize_words(" ".join(self.files + self.dirs))
+        prose = self._normalize_words(" ".join(prose_parts))
+        name_counts = Counter(names.split())
+        prose_counts = Counter(prose.split())
 
         for domain, config in self.DOMAIN_PATTERNS.items():
+            prose_forms = config.get("prose_forms", {})
+
+            def count(kw: str) -> int:
+                total = self._count_keyword(kw, names, name_counts)
+                prose_kw = prose_forms.get(kw, kw)
+                if prose_kw:
+                    total += self._count_keyword(prose_kw, prose, prose_counts)
+                return total
+
             total_weight = 0
             max_possible = 0
             for kw_spec in config["keywords"]:
-                parts = kw_spec.split(":")
-                kw, weight = parts[0], int(parts[1])
+                kw, weight_text = kw_spec.split(":")
+                weight = int(weight_text)
                 max_possible += weight
-                if kw in all_text:
-                    # Count occurrences (capped at 5)
-                    occurrences = min(all_text.count(kw), 5)
+                occurrences = min(count(kw), 5)
+                if occurrences:
                     total_weight += weight * (1 + 0.1 * (occurrences - 1))
+
+            # Technologies only reinforce a domain; they are not evidence of one.
+            if total_weight == 0:
+                continue
+
+            requires = config.get("requires")
+            if requires:
+                any_of = requires.get("any_of", [])
+                all_of = requires.get("all_of", [])
+                enough = any_of and sum(1 for kw in any_of if count(kw)) >= requires["min"]
+                complete = all_of and all(any(map(count, group)) for group in all_of)
+                if not (enough or complete):
+                    continue
 
             # Apply tech boost
             for tech, boost in config.get("tech_boost", {}).items():
                 if tech in self.detected_tech and self.detected_tech[tech] > 0.3:
                     total_weight += boost * max_possible
 
-            if total_weight > 0 and max_possible > 0:
-                self.detected_domains[domain] = min(total_weight / (max_possible * 0.35), 1.0)
+            self.detected_domains[domain] = min(total_weight / (max_possible * 0.35), 1.0)
 
     # ───────────────────────────────────────────────────────────────
     # STACK CLASSIFICATION
